@@ -29,8 +29,6 @@ const buildExtractorScript = (req: HiddenWebviewRequest): string => {
 
   return `
     (function() {
-      if (window.__lnrHiddenExtracting) return;
-      window.__lnrHiddenExtracting = true;
       var reqId = ${req.id};
       var selector = ${selectorJson};
       var settleMs = ${settleMs};
@@ -98,6 +96,8 @@ const HiddenWebViewHost = () => {
     useState<HiddenWebviewRequest | null>(null);
   const webViewRef = useRef<WebView<object> | null>(null);
   const topFrameUrlRef = useRef<string | null>(null);
+  /** Tracks which request already had the extractor injected for the current document load. */
+  const injectedRequestIdRef = useRef<number | null>(null);
   /** An HTTP error held back until the page shows whether it is a site check. */
   const heldHttpErrorRef = useRef<{ id: number; error: Error } | null>(null);
   const defaultUserAgent = useMemo(() => getUserAgent(), []);
@@ -110,14 +110,24 @@ const HiddenWebViewHost = () => {
 
   useEffect(() => {
     topFrameUrlRef.current = activeRequest?.url ?? null;
+    injectedRequestIdRef.current = null;
   }, [activeRequest]);
 
   const injectExtractor = useCallback(() => {
-    if (!activeRequest) {
+    if (
+      !activeRequest ||
+      injectedRequestIdRef.current === activeRequest.id ||
+      !webViewRef.current
+    ) {
       return;
     }
-    webViewRef.current?.injectJavaScript(buildExtractorScript(activeRequest));
+    injectedRequestIdRef.current = activeRequest.id;
+    webViewRef.current.injectJavaScript(buildExtractorScript(activeRequest));
   }, [activeRequest]);
+
+  const handleLoadStart = useCallback(() => {
+    injectedRequestIdRef.current = null;
+  }, []);
 
   const handleLoadEnd = injectExtractor;
 
@@ -130,6 +140,7 @@ const HiddenWebViewHost = () => {
         topFrameUrlRef.current = nav.url;
       }
       if (nav.loading) {
+        injectedRequestIdRef.current = null;
         return;
       }
       injectExtractor();
@@ -286,6 +297,7 @@ const HiddenWebViewHost = () => {
         domStorageEnabled={true}
         thirdPartyCookiesEnabled={true}
         setSupportMultipleWindows={false}
+        onLoadStart={handleLoadStart}
         onLoadEnd={handleLoadEnd}
         onNavigationStateChange={handleNavigationStateChange}
         onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}

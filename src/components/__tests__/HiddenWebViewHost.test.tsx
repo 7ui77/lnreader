@@ -8,11 +8,15 @@ import {
 } from '@plugins/helpers/hiddenWebview';
 
 type MockWebViewProps = {
+  onLoadStart?: () => void;
+  onLoadEnd?: () => void;
+  onNavigationStateChange?: (nav: { url: string; loading: boolean }) => void;
   onMessage(event: { nativeEvent: { data: string } }): void;
   source: { uri: string };
 };
 
 const mockWebView: { props?: MockWebViewProps } = {};
+const mockInjectJavaScript = jest.fn();
 
 const mockTheme = {
   primary: '#6750a4',
@@ -38,7 +42,7 @@ jest.mock('react-native-webview', () => {
     __esModule: true,
     default: ReactMock.forwardRef((props: MockWebViewProps, ref) => {
       ReactMock.useImperativeHandle(ref, () => ({
-        injectJavaScript: jest.fn(),
+        injectJavaScript: mockInjectJavaScript,
       }));
       mockWebView.props = props;
       return ReactMock.createElement(ViewMock, {
@@ -136,6 +140,7 @@ const getHiddenContainer = () => {
 describe('HiddenWebViewHost', () => {
   beforeEach(() => {
     mockWebView.props = undefined;
+    mockInjectJavaScript.mockClear();
   });
 
   it('renders a fixed 390x844 off-screen mobile viewport hidden from touch and accessibility', async () => {
@@ -198,5 +203,84 @@ describe('HiddenWebViewHost', () => {
         includeHiddenElements: true,
       }),
     ).toBeNull();
+  });
+
+  it('does not attach __lnrHiddenExtracting or any window globals when extracting', async () => {
+    render(<HiddenWebViewHost />);
+
+    const url = 'https://fenrirealm.com/series/test/3';
+    const { pending } = openRequestWithId(url);
+
+    mockWebView.props?.onLoadEnd?.();
+    expect(mockInjectJavaScript).toHaveBeenCalledTimes(1);
+
+    const script = mockInjectJavaScript.mock.calls[0][0] as string;
+    expect(script).not.toContain('__lnrHiddenExtracting');
+
+    const postMessage = jest.fn();
+    const sandboxWindow: Record<string, unknown> = {
+      location: { href: url },
+      ReactNativeWebView: { postMessage },
+    };
+    const keysBefore = Reflect.ownKeys(sandboxWindow);
+    const sandboxDocument = {
+      readyState: 'complete',
+      title: 'Clean Page',
+      documentElement: { outerHTML: '<html><body><p>Hello</p></body></html>' },
+      querySelectorAll: () => [],
+    };
+    const runTimeout = (fn: () => void) => {
+      fn();
+      return 0;
+    };
+
+    const runScript = new Function('window', 'document', 'setTimeout', script);
+    runScript(sandboxWindow, sandboxDocument, runTimeout);
+
+    expect(Reflect.ownKeys(sandboxWindow)).toEqual(keysBefore);
+    expect('__lnrHiddenExtracting' in sandboxWindow).toBe(false);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      mockWebView.props?.onMessage({
+        nativeEvent: { data: postMessage.mock.calls[0][0] },
+      });
+    });
+
+    await expect(pending).resolves.toMatchObject({
+      ok: true,
+      title: 'Clean Page',
+    });
+  });
+
+  it('deduplicates extractor injection per document load and re-injects after navigation starts', async () => {
+    render(<HiddenWebViewHost />);
+
+    const url = 'https://fenrirealm.com/series/test/4';
+    const { pending, requestId } = openRequestWithId(url);
+
+    mockWebView.props?.onLoadEnd?.();
+    mockWebView.props?.onNavigationStateChange?.({ url, loading: false });
+    mockWebView.props?.onNavigationStateChange?.({
+      url: `${url}#spa`,
+      loading: false,
+    });
+    expect(mockInjectJavaScript).toHaveBeenCalledTimes(1);
+
+    mockWebView.props?.onLoadStart?.();
+    mockWebView.props?.onLoadEnd?.();
+    expect(mockInjectJavaScript).toHaveBeenCalledTimes(2);
+
+    mockWebView.props?.onNavigationStateChange?.({ url, loading: true });
+    mockWebView.props?.onNavigationStateChange?.({ url, loading: false });
+    expect(mockInjectJavaScript).toHaveBeenCalledTimes(3);
+
+    postResult(
+      requestId,
+      url,
+      'Chapter 4',
+      '<html><body><p>Reloaded</p></body></html>',
+    );
+    await expect(pending).resolves.toMatchObject({ ok: true });
   });
 });
