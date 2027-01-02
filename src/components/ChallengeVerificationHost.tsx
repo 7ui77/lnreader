@@ -18,16 +18,30 @@ import {
  * check. Titles are Cloudflare's own; the element ids are on its challenge
  * pages only (Turnstile boxes on ordinary pages do not count).
  */
-const buildStateScript = (id: number) => `
+export const buildStateScript = (id: number, waitForSelector?: string) => `
   (function() {
     if (window.__lnrSiteCheckWatch) { window.__lnrSiteCheckWatch(); return; }
     var titles = ['just a moment...', 'attention required! | cloudflare',
       'one moment...', 'un instant...', 'bot verification'];
+    var selector = ${waitForSelector ? JSON.stringify(waitForSelector) : 'null'};
     function report() {
       var title = (document.title || '').trim().toLowerCase();
-      var challenge = titles.indexOf(title) !== -1 ||
+      var interstitial = titles.indexOf(title) !== -1 ||
         /\\bcloudflare\\b/.test(title) ||
         !!document.querySelector('#challenge-form, #challenge-stage, #challenge-running, #cf-challenge-running');
+      var challenge = interstitial;
+      if (!challenge && selector !== null) {
+        var hasExpectedContent = false;
+        try {
+          var matches = document.querySelectorAll(selector);
+          hasExpectedContent = Array.prototype.some.call(matches, function(el) {
+            return (el.textContent || '').trim().length > 0;
+          });
+        } catch (err) {
+          hasExpectedContent = false;
+        }
+        challenge = !hasExpectedContent;
+      }
       window.ReactNativeWebView.postMessage(JSON.stringify({
         id: ${id},
         url: window.location.href,
@@ -98,7 +112,9 @@ const ChallengeVerificationHost = () => {
 
   const injectWatcher = useCallback(() => {
     if (request) {
-      webViewRef.current?.injectJavaScript(buildStateScript(request.id));
+      webViewRef.current?.injectJavaScript(
+        buildStateScript(request.id, request.waitForSelector),
+      );
     }
   }, [request]);
 

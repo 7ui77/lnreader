@@ -16,6 +16,7 @@ export interface HiddenWebviewResponse {
   url: string;
   html: string;
   title: string;
+  challengeDetected?: boolean;
 }
 
 export interface HiddenWebviewRequest {
@@ -216,6 +217,26 @@ const enqueueHiddenWebviewRequest = (
   });
 };
 
+const IN_PAGE_CHALLENGE_PATTERNS = [
+  /challenges\.cloudflare\.com\/turnstile/i,
+  /\bcf-turnstile(?:-response)?\b/i,
+  /\bcf-chl-widget-/i,
+  /confirm you['’]re human/i,
+];
+
+/**
+ * Detects embedded Turnstile / human-verification widgets inside a normal
+ * page. Kept separate from `isChallengeHtml` so ordinary `fetchApi` responses
+ * that merely include a Turnstile script or footer are not falsely flagged.
+ */
+export const isInPageChallengeHtml = (html: string): boolean =>
+  IN_PAGE_CHALLENGE_PATTERNS.some(pattern => pattern.test(html));
+
+export const isHiddenWebviewChallenge = (res: HiddenWebviewResponse): boolean =>
+  isChallengeHtml(res.html) ||
+  (!res.ok &&
+    (Boolean(res.challengeDetected) || isInPageChallengeHtml(res.html)));
+
 /**
  * Loads `url` in the hidden WebView. If the page it ends on is a site check,
  * the check is shown to the person and, once they pass it, the page is
@@ -227,18 +248,21 @@ export const fetchViaWebviewForSite = (
   options?: HiddenWebviewFetchOptions,
 ): Promise<HiddenWebviewResponse> =>
   enqueueHiddenWebviewRequest(url, site, options).then(async res => {
-    if (!isChallengeHtml(res.html)) {
+    if (!isHiddenWebviewChallenge(res)) {
       return res;
     }
     const passed = await requestChallengeVerification(
       res.url || url,
       options?.userAgent,
+      options?.waitForSelector
+        ? { waitForSelector: options.waitForSelector }
+        : undefined,
     );
     if (!passed) {
       return res;
     }
     const retried = await enqueueHiddenWebviewRequest(url, site, options);
-    if (isChallengeHtml(retried.html)) {
+    if (isHiddenWebviewChallenge(retried)) {
       noteSiteCheckDidNotHelp(retried.url || url);
     }
     return retried;

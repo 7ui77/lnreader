@@ -15,6 +15,7 @@ import { fetchApi, fetchText } from '../fetch';
 import {
   completeHiddenWebviewRequest,
   fetchViaWebviewForSite,
+  isInPageChallengeHtml,
   isPossibleSiteCheckStatus,
   resultAfterHttpError,
   subscribeHiddenWebview,
@@ -503,6 +504,167 @@ describe('challengeVerification', () => {
           'https://site.test',
         );
         expect(res.html).toBe(CHALLENGE_PAGE);
+        expect(seen).toHaveLength(1);
+      } finally {
+        unsubscribe();
+        unsubscribeHidden();
+      }
+    });
+
+    it('detects in-page Turnstile markers without flagging normal chapter HTML', () => {
+      const turnstileSamples = [
+        '<div class="cf-turnstile"></div>',
+        '<input type="hidden" name="cf-turnstile-response" value="" />',
+        '<iframe src="https://challenges.cloudflare.com/turnstile/v0/api.js"></iframe>',
+        '<div id="cf-chl-widget-abc123"></div>',
+        "<div>Confirm you're human to continue reading</div>",
+      ];
+      for (const sample of turnstileSamples) {
+        expect(isInPageChallengeHtml(sample)).toBe(true);
+      }
+      expect(isInPageChallengeHtml(SITE_PAGE)).toBe(false);
+    });
+
+    it('opens site check with waitForSelector on failed in-page Turnstile response (challengeDetected: true)', async () => {
+      const inPageHtml =
+        '<html><head><title>Chapter 1</title></head><body><div class="cf-turnstile"></div></body></html>';
+      const pages = [
+        { ok: false, html: inPageHtml, challengeDetected: true },
+        { ok: true, html: SITE_PAGE },
+      ];
+      const unsubscribeHidden = subscribeHiddenWebview(req => {
+        if (!req) {
+          return;
+        }
+        const page = pages.shift()!;
+        Promise.resolve().then(() =>
+          completeHiddenWebviewRequest(req.id, {
+            ok: page.ok,
+            url: req.url,
+            html: page.html,
+            title: 'Chapter 1',
+            ...(page.challengeDetected ? { challengeDetected: true } : {}),
+          }),
+        );
+      });
+      const seen: ChallengeVerificationRequest[] = [];
+      const unsubscribe = mountHost(true, seen);
+      try {
+        const res = await fetchViaWebviewForSite(
+          'https://site.test/c/1',
+          'https://site.test',
+          { waitForSelector: '.reader p' },
+        );
+        expect(res.html).toBe(SITE_PAGE);
+        expect(seen).toHaveLength(1);
+        expect(seen[0].waitForSelector).toBe('.reader p');
+      } finally {
+        unsubscribe();
+        unsubscribeHidden();
+      }
+    });
+
+    it('opens site check on failed in-page Turnstile response even when challengeDetected is omitted', async () => {
+      const inPageHtml =
+        "<html><head><title>Chapter 1</title></head><body>Confirm you're human to continue reading</body></html>";
+      const pages = [
+        { ok: false, html: inPageHtml },
+        { ok: true, html: SITE_PAGE },
+      ];
+      const unsubscribeHidden = subscribeHiddenWebview(req => {
+        if (!req) {
+          return;
+        }
+        const page = pages.shift()!;
+        Promise.resolve().then(() =>
+          completeHiddenWebviewRequest(req.id, {
+            ok: page.ok,
+            url: req.url,
+            html: page.html,
+            title: 'Chapter 1',
+          }),
+        );
+      });
+      const seen: ChallengeVerificationRequest[] = [];
+      const unsubscribe = mountHost(true, seen);
+      try {
+        const res = await fetchViaWebviewForSite(
+          'https://site.test/c/1',
+          'https://site.test',
+          { waitForSelector: '.reader p' },
+        );
+        expect(res.html).toBe(SITE_PAGE);
+        expect(seen).toHaveLength(1);
+        expect(seen[0].waitForSelector).toBe('.reader p');
+      } finally {
+        unsubscribe();
+        unsubscribeHidden();
+      }
+    });
+
+    it('does not trigger site check when ok is true even if page contains Turnstile footer markup', async () => {
+      const okWithTurnstile =
+        '<html><head><title>Chapter 1</title></head><body><p>Story</p><div class="cf-turnstile"></div></body></html>';
+      const unsubscribeHidden = subscribeHiddenWebview(req => {
+        if (!req) {
+          return;
+        }
+        Promise.resolve().then(() =>
+          completeHiddenWebviewRequest(req.id, {
+            ok: true,
+            url: req.url,
+            html: okWithTurnstile,
+            title: 'Chapter 1',
+          }),
+        );
+      });
+      const seen: ChallengeVerificationRequest[] = [];
+      const unsubscribe = mountHost(true, seen);
+      try {
+        const res = await fetchViaWebviewForSite(
+          'https://site.test/c/1',
+          'https://site.test',
+          { waitForSelector: '.reader p' },
+        );
+        expect(res.html).toBe(okWithTurnstile);
+        expect(seen).toHaveLength(0);
+      } finally {
+        unsubscribe();
+        unsubscribeHidden();
+      }
+    });
+
+    it('notes cooldown when retry after passing stays an in-page Turnstile failure', async () => {
+      const inPageHtml =
+        '<html><head><title>Chapter 1</title></head><body><div class="cf-turnstile"></div></body></html>';
+      const unsubscribeHidden = subscribeHiddenWebview(req => {
+        if (!req) {
+          return;
+        }
+        Promise.resolve().then(() =>
+          completeHiddenWebviewRequest(req.id, {
+            ok: false,
+            url: req.url,
+            html: inPageHtml,
+            title: 'Chapter 1',
+            challengeDetected: true,
+          }),
+        );
+      });
+      const seen: ChallengeVerificationRequest[] = [];
+      const unsubscribe = mountHost(true, seen);
+      try {
+        await fetchViaWebviewForSite(
+          'https://site.test/c/1',
+          'https://site.test',
+          { waitForSelector: '.reader p' },
+        );
+        const res = await fetchViaWebviewForSite(
+          'https://site.test/c/2',
+          'https://site.test',
+          { waitForSelector: '.reader p' },
+        );
+        expect(res.html).toBe(inPageHtml);
         expect(seen).toHaveLength(1);
       } finally {
         unsubscribe();

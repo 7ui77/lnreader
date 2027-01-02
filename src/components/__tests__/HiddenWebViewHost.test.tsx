@@ -1,22 +1,17 @@
 import React from 'react';
-import { StyleSheet } from 'react-native';
-import { act, render, screen } from '@test-utils';
+import { act, render } from '@test-utils';
 import HiddenWebViewHost from '../HiddenWebViewHost';
 import {
   fetchViaWebviewForSite,
   subscribeHiddenWebview,
 } from '@plugins/helpers/hiddenWebview';
+import type { NativeHiddenWebViewFetchResult } from '@modules/native-hidden-webview';
 
-type MockWebViewProps = {
-  onLoadStart?: () => void;
-  onLoadEnd?: () => void;
-  onNavigationStateChange?: (nav: { url: string; loading: boolean }) => void;
-  onMessage(event: { nativeEvent: { data: string } }): void;
-  source: { uri: string };
-};
-
-const mockWebView: { props?: MockWebViewProps } = {};
-const mockInjectJavaScript = jest.fn();
+const mockFetchPage = jest.fn<
+  Promise<NativeHiddenWebViewFetchResult>,
+  [number, string, string, string, string | null, number, number]
+>();
+const mockCancelRequest = jest.fn<void, [number]>();
 
 const mockTheme = {
   primary: '#6750a4',
@@ -34,23 +29,14 @@ const mockTheme = {
   rippleColor: 'rgba(0,0,0,0.1)',
 };
 
-jest.mock('react-native-webview', () => {
-  const ReactMock = jest.requireActual<typeof import('react')>('react');
-  const { View: ViewMock } =
-    jest.requireActual<typeof import('react-native')>('react-native');
-  return {
-    __esModule: true,
-    default: ReactMock.forwardRef((props: MockWebViewProps, ref) => {
-      ReactMock.useImperativeHandle(ref, () => ({
-        injectJavaScript: mockInjectJavaScript,
-      }));
-      mockWebView.props = props;
-      return ReactMock.createElement(ViewMock, {
-        testID: 'mock-hidden-webview',
-      });
-    }),
-  };
-});
+jest.mock('@modules/native-hidden-webview', () => ({
+  __esModule: true,
+  default: {
+    fetchPage: (...args: Parameters<typeof mockFetchPage>) =>
+      mockFetchPage(...args),
+    cancelRequest: (requestId: number) => mockCancelRequest(requestId),
+  },
+}));
 
 jest.mock(
   'react-native-safe-area-context',
@@ -81,7 +67,25 @@ jest.mock('@screens/novel/NovelContext', () => ({
     children,
 }));
 
-const openRequestWithId = (url: string) => {
+const createDeferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
+const openRequestWithId = (
+  url: string,
+  options?: {
+    waitForSelector?: string;
+    timeoutMs?: number;
+    settleMs?: number;
+    userAgent?: string;
+  },
+) => {
   let requestId: number | null = null;
   const unsubscribe = subscribeHiddenWebview(req => {
     if (req) {
@@ -93,6 +97,7 @@ const openRequestWithId = (url: string) => {
     act(() => {
       pending = fetchViaWebviewForSite(url, 'https://fenrirealm.com', {
         timeoutMs: 5000,
+        ...options,
       });
     });
   } finally {
@@ -104,183 +109,218 @@ const openRequestWithId = (url: string) => {
   return { pending, requestId };
 };
 
-const postResult = (
-  requestId: number,
-  url: string,
-  title: string,
-  html: string,
-) => {
-  act(() => {
-    mockWebView.props?.onMessage({
-      nativeEvent: {
-        data: JSON.stringify({
-          type: 'result',
-          id: requestId,
-          ok: true,
-          url,
-          title,
-          html,
-        }),
-      },
-    });
-  });
-};
-
-const getHiddenContainer = () => {
-  const webview = screen.getByTestId('mock-hidden-webview', {
-    includeHiddenElements: true,
-  });
-  let node = webview.parent;
-  while (node && typeof node.type !== 'string') {
-    node = node.parent;
-  }
-  return node;
-};
-
 describe('HiddenWebViewHost', () => {
   beforeEach(() => {
-    mockWebView.props = undefined;
-    mockInjectJavaScript.mockClear();
+    mockFetchPage.mockReset();
+    mockCancelRequest.mockReset();
   });
 
-  it('renders a fixed 390x844 off-screen mobile viewport hidden from touch and accessibility', async () => {
-    render(<HiddenWebViewHost />);
-
+  it('renders nothing and delegates requests to NativeHiddenWebView.fetchPage', async () => {
     const url = 'https://fenrirealm.com/series/test/1';
-    const { pending, requestId } = openRequestWithId(url);
-    const container = getHiddenContainer();
-    expect(container).not.toBeNull();
-    const flatStyle = StyleSheet.flatten(container!.props.style);
+    const deferred = createDeferred<NativeHiddenWebViewFetchResult>();
+    mockFetchPage.mockReturnValue(deferred.promise);
 
-    expect(flatStyle).toMatchObject({
-      position: 'absolute',
-      opacity: 0,
-      overflow: 'hidden',
-      width: 390,
-      height: 844,
-      left: -490,
-      top: 0,
+    const view = render(<HiddenWebViewHost />);
+    let leaf = view.toJSON();
+    while (
+      leaf &&
+      !Array.isArray(leaf) &&
+      leaf.children &&
+      leaf.children.length === 1 &&
+      typeof leaf.children[0] === 'object'
+    ) {
+      leaf = leaf.children[0];
+    }
+    expect(leaf && !Array.isArray(leaf) ? leaf.children : null).toBeNull();
+
+    const { pending, requestId } = openRequestWithId(url, {
+      waitForSelector: '.chapter-view p',
+      timeoutMs: 7000,
+      settleMs: 450,
     });
-    expect(container!.props.pointerEvents).toBe('none');
-    expect(container!.props.importantForAccessibility).toBe(
-      'no-hide-descendants',
-    );
-    expect(container!.props.accessibilityElementsHidden).toBe(true);
 
-    postResult(
+    expect(mockFetchPage).toHaveBeenCalledTimes(1);
+    expect(mockFetchPage).toHaveBeenCalledWith(
       requestId,
       url,
-      'Test',
-      '<html><body><p>Hello</p></body></html>',
+      'https://fenrirealm.com',
+      'TestAgent/1.0',
+      '.chapter-view p',
+      7000,
+      450,
     );
-    await expect(pending).resolves.toMatchObject({ ok: true, title: 'Test' });
-  });
 
-  it('resolves the pending request and unmounts the WebView on result message', async () => {
-    render(<HiddenWebViewHost />);
-
-    const url = 'https://fenrirealm.com/series/test/2';
-    const { pending, requestId } = openRequestWithId(url);
-
-    expect(mockWebView.props?.source.uri).toBe(url);
-
-    postResult(
-      requestId,
-      url,
-      'Chapter 2',
-      '<html><body><p>Chapter text</p></body></html>',
-    );
+    await act(async () => {
+      deferred.resolve({
+        ok: true,
+        url,
+        title: 'Chapter 1',
+        html: '<html><body><p>Hello</p></body></html>',
+      });
+      await deferred.promise;
+    });
 
     await expect(pending).resolves.toEqual({
       ok: true,
       url,
-      title: 'Chapter 2',
-      html: '<html><body><p>Chapter text</p></body></html>',
+      title: 'Chapter 1',
+      html: '<html><body><p>Hello</p></body></html>',
     });
-
-    expect(
-      screen.queryByTestId('mock-hidden-webview', {
-        includeHiddenElements: true,
-      }),
-    ).toBeNull();
   });
 
-  it('does not attach __lnrHiddenExtracting or any window globals when extracting', async () => {
-    render(<HiddenWebViewHost />);
-
-    const url = 'https://fenrirealm.com/series/test/3';
-    const { pending } = openRequestWithId(url);
-
-    mockWebView.props?.onLoadEnd?.();
-    expect(mockInjectJavaScript).toHaveBeenCalledTimes(1);
-
-    const script = mockInjectJavaScript.mock.calls[0][0] as string;
-    expect(script).not.toContain('__lnrHiddenExtracting');
-
-    const postMessage = jest.fn();
-    const sandboxWindow: Record<string, unknown> = {
-      location: { href: url },
-      ReactNativeWebView: { postMessage },
-    };
-    const keysBefore = Reflect.ownKeys(sandboxWindow);
-    const sandboxDocument = {
-      readyState: 'complete',
-      title: 'Clean Page',
-      documentElement: { outerHTML: '<html><body><p>Hello</p></body></html>' },
-      querySelectorAll: () => [],
-    };
-    const runTimeout = (fn: () => void) => {
-      fn();
-      return 0;
-    };
-
-    const runScript = new Function('window', 'document', 'setTimeout', script);
-    runScript(sandboxWindow, sandboxDocument, runTimeout);
-
-    expect(Reflect.ownKeys(sandboxWindow)).toEqual(keysBefore);
-    expect('__lnrHiddenExtracting' in sandboxWindow).toBe(false);
-    expect(postMessage).toHaveBeenCalledTimes(1);
-
-    act(() => {
-      mockWebView.props?.onMessage({
-        nativeEvent: { data: postMessage.mock.calls[0][0] },
-      });
-    });
-
-    await expect(pending).resolves.toMatchObject({
+  it('passes request userAgent override and null selector when omitted', async () => {
+    const url = 'https://fenrirealm.com/series/test/2';
+    mockFetchPage.mockResolvedValue({
       ok: true,
-      title: 'Clean Page',
+      url,
+      title: 'Chapter 2',
+      html: '<html><body><p>Text</p></body></html>',
     });
-  });
 
-  it('deduplicates extractor injection per document load and re-injects after navigation starts', async () => {
     render(<HiddenWebViewHost />);
-
-    const url = 'https://fenrirealm.com/series/test/4';
-    const { pending, requestId } = openRequestWithId(url);
-
-    mockWebView.props?.onLoadEnd?.();
-    mockWebView.props?.onNavigationStateChange?.({ url, loading: false });
-    mockWebView.props?.onNavigationStateChange?.({
-      url: `${url}#spa`,
-      loading: false,
+    const { pending, requestId } = openRequestWithId(url, {
+      userAgent: 'CustomAgent/2.0',
     });
-    expect(mockInjectJavaScript).toHaveBeenCalledTimes(1);
 
-    mockWebView.props?.onLoadStart?.();
-    mockWebView.props?.onLoadEnd?.();
-    expect(mockInjectJavaScript).toHaveBeenCalledTimes(2);
-
-    mockWebView.props?.onNavigationStateChange?.({ url, loading: true });
-    mockWebView.props?.onNavigationStateChange?.({ url, loading: false });
-    expect(mockInjectJavaScript).toHaveBeenCalledTimes(3);
-
-    postResult(
+    expect(mockFetchPage).toHaveBeenCalledWith(
       requestId,
       url,
-      'Chapter 4',
-      '<html><body><p>Reloaded</p></body></html>',
+      'https://fenrirealm.com',
+      'CustomAgent/2.0',
+      null,
+      5000,
+      300,
     );
-    await expect(pending).resolves.toMatchObject({ ok: true });
+
+    await act(async () => {
+      await expect(pending).resolves.toMatchObject({
+        ok: true,
+        title: 'Chapter 2',
+      });
+    });
+  });
+
+  it('returns challenge HTML when heldHttpError is present on a challenge page', async () => {
+    const url = 'https://fenrirealm.com/series/test/3';
+    const challengeHtml =
+      '<html><head><title>Just a moment...</title></head><body></body></html>';
+    mockFetchPage.mockResolvedValue({
+      ok: true,
+      url,
+      title: 'Just a moment...',
+      html: challengeHtml,
+      heldHttpError: 'fetchViaWebview: HTTP 403',
+    });
+
+    render(<HiddenWebViewHost />);
+    const { pending } = openRequestWithId(url);
+
+    await act(async () => {
+      await expect(pending).resolves.toEqual({
+        ok: true,
+        url,
+        title: 'Just a moment...',
+        html: challengeHtml,
+      });
+    });
+  });
+
+  it('rejects with heldHttpError when the page is not a challenge page', async () => {
+    const url = 'https://fenrirealm.com/series/test/4';
+    mockFetchPage.mockResolvedValue({
+      ok: true,
+      url,
+      title: 'Forbidden',
+      html: '<html><body><p>Access denied</p></body></html>',
+      heldHttpError: 'fetchViaWebview: HTTP 403',
+    });
+
+    render(<HiddenWebViewHost />);
+    const { pending } = openRequestWithId(url);
+
+    await act(async () => {
+      await expect(pending).rejects.toThrow('fetchViaWebview: HTTP 403');
+    });
+  });
+
+  it('rejects when native returns a cross-origin final URL', async () => {
+    const url = 'https://fenrirealm.com/series/test/5';
+    mockFetchPage.mockResolvedValue({
+      ok: true,
+      url: 'https://evil.example/phish',
+      title: 'Evil',
+      html: '<html><body>nope</body></html>',
+    });
+
+    render(<HiddenWebViewHost />);
+    const { pending } = openRequestWithId(url);
+
+    await act(async () => {
+      await expect(pending).rejects.toThrow('cross-origin URL');
+    });
+  });
+
+  it('rejects when NativeHiddenWebView.fetchPage rejects', async () => {
+    const url = 'https://fenrirealm.com/series/test/6';
+    mockFetchPage.mockRejectedValue(new Error('fetchViaWebview: HTTP 500'));
+
+    render(<HiddenWebViewHost />);
+    const { pending } = openRequestWithId(url);
+
+    await act(async () => {
+      await expect(pending).rejects.toThrow('fetchViaWebview: HTTP 500');
+    });
+  });
+
+  it('forwards challengeDetected when native reports an active challenge', async () => {
+    const url = 'https://fenrirealm.com/series/test/8';
+    const turnstileHtml =
+      '<html><head><title>Chapter 8</title></head><body><div class="cf-turnstile"></div></body></html>';
+    mockFetchPage.mockResolvedValue({
+      ok: false,
+      url,
+      title: 'Chapter 8',
+      html: turnstileHtml,
+      challengeDetected: true,
+    });
+
+    render(<HiddenWebViewHost />);
+    const { pending } = openRequestWithId(url, {
+      waitForSelector: '.reader p',
+    });
+
+    await act(async () => {
+      await expect(pending).resolves.toEqual({
+        ok: false,
+        url,
+        title: 'Chapter 8',
+        html: turnstileHtml,
+        challengeDetected: true,
+      });
+    });
+  });
+
+  it('cancels the native request on unmount and ignores late settlement', async () => {
+    const url = 'https://fenrirealm.com/series/test/7';
+    const deferred = createDeferred<NativeHiddenWebViewFetchResult>();
+    mockFetchPage.mockReturnValue(deferred.promise);
+
+    const view = render(<HiddenWebViewHost />);
+    const { pending, requestId } = openRequestWithId(url);
+
+    view.unmount();
+
+    expect(mockCancelRequest).toHaveBeenCalledWith(requestId);
+    await expect(pending).rejects.toThrow('HiddenWebViewHost unmounted');
+
+    await act(async () => {
+      deferred.resolve({
+        ok: true,
+        url,
+        title: 'Late',
+        html: '<html><body>late</body></html>',
+      });
+      await deferred.promise;
+    });
   });
 });

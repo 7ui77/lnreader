@@ -166,6 +166,7 @@
           "native-backup-restore",
           "nitro-epub",
           "native-background-tasks",
+          "native-hidden-webview",
           "@react-native-vector-icons/material-design-icons",
           "lottie-ios"
         ]

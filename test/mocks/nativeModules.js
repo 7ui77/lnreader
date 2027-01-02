@@ -89,6 +89,14 @@ jest.mock('@modules/native-widgets', () => ({
   },
 }));
 
+jest.mock('@modules/native-hidden-webview', () => ({
+  __esModule: true,
+  default: {
+    fetchPage: jest.fn(),
+    cancelRequest: jest.fn(),
+  },
+}));
+
 jest.mock('@modules/native-zip-archive', () => ({
   __esModule: true,
   default: {

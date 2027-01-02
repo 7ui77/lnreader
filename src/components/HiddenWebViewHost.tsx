@@ -1,105 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
-import WebView, {
-  WebViewMessageEvent,
-  WebViewNavigation,
-} from 'react-native-webview';
-import type {
-  ShouldStartLoadRequest,
-  WebViewErrorEvent,
-  WebViewHttpErrorEvent,
-} from 'react-native-webview/lib/WebViewTypes';
+import { useEffect, useMemo, useState } from 'react';
 
 import { getUserAgent } from '@hooks/persisted/useUserAgent';
+import NativeHiddenWebView from '@modules/native-hidden-webview';
 import {
   completeHiddenWebviewRequest,
   failHiddenWebviewRequest,
   HiddenWebviewRequest,
-  isPossibleSiteCheckStatus,
   resultAfterHttpError,
   subscribeHiddenWebview,
   validateSameOriginUrl,
 } from '@plugins/helpers/hiddenWebview';
 
-const buildExtractorScript = (req: HiddenWebviewRequest): string => {
-  const selectorJson = req.waitForSelector
-    ? JSON.stringify(req.waitForSelector)
-    : 'null';
-  const settleMs = Math.max(0, req.settleMs);
-
-  return `
-    (function() {
-      var reqId = ${req.id};
-      var selector = ${selectorJson};
-      var settleMs = ${settleMs};
-      var startedAt = Date.now();
-      var maxWaitMs = ${Math.max(1000, req.timeoutMs - 500)};
-
-      function sendResult(ok) {
-        try {
-          window.ReactNativeWebView.postMessage(JSON.stringify({
-            type: 'result',
-            id: reqId,
-            ok: ok,
-            url: window.location.href || '',
-            title: document.title || '',
-            html: document.documentElement ? document.documentElement.outerHTML : ''
-          }));
-        } catch (err) {
-          window.ReactNativeWebView.postMessage(JSON.stringify({
-            type: 'error',
-            id: reqId,
-            message: String(err && err.message ? err.message : err)
-          }));
-        }
-      }
-
-      function checkReady() {
-        if (document.readyState !== 'complete') {
-          setTimeout(checkReady, 150);
-          return;
-        }
-        if (selector) {
-          var matches = document.querySelectorAll(selector);
-          var hasContent = Array.prototype.some.call(matches, function(el) {
-            return (el.textContent || '').trim().length > 0;
-          });
-          if (hasContent) {
-            setTimeout(function() { sendResult(true); }, settleMs);
-            return;
-          }
-          if (Date.now() - startedAt >= maxWaitMs) {
-            sendResult(false);
-            return;
-          }
-          setTimeout(checkReady, 250);
-          return;
-        }
-        setTimeout(function() { sendResult(true); }, settleMs);
-      }
-
-      checkReady();
-    })();
-    true;
-  `;
-};
-
-// IntersectionObserver-virtualized SPAs unmount chapter content in a 1x1 WebView viewport.
-// Keep a fixed mobile viewport so HiddenWebViewHost does not subscribe to window dimension
-// changes while idle or allocate oversized tablet/landscape off-screen WebView surfaces.
-const HIDDEN_VIEWPORT_WIDTH = 390;
-const HIDDEN_VIEWPORT_HEIGHT = 844;
-const HIDDEN_OFFSCREEN_OFFSET = HIDDEN_VIEWPORT_WIDTH + 100;
-
 const HiddenWebViewHost = () => {
   const [activeRequest, setActiveRequest] =
     useState<HiddenWebviewRequest | null>(null);
-  const webViewRef = useRef<WebView<object> | null>(null);
-  const topFrameUrlRef = useRef<string | null>(null);
-  /** Tracks which request already had the extractor injected for the current document load. */
-  const injectedRequestIdRef = useRef<number | null>(null);
-  /** An HTTP error held back until the page shows whether it is a site check. */
-  const heldHttpErrorRef = useRef<{ id: number; error: Error } | null>(null);
   const defaultUserAgent = useMemo(() => getUserAgent(), []);
 
   useEffect(() => {
@@ -109,216 +23,81 @@ const HiddenWebViewHost = () => {
   }, []);
 
   useEffect(() => {
-    topFrameUrlRef.current = activeRequest?.url ?? null;
-    injectedRequestIdRef.current = null;
-  }, [activeRequest]);
-
-  const injectExtractor = useCallback(() => {
-    if (
-      !activeRequest ||
-      injectedRequestIdRef.current === activeRequest.id ||
-      !webViewRef.current
-    ) {
+    if (!activeRequest) {
       return;
     }
-    injectedRequestIdRef.current = activeRequest.id;
-    webViewRef.current.injectJavaScript(buildExtractorScript(activeRequest));
-  }, [activeRequest]);
 
-  const handleLoadStart = useCallback(() => {
-    injectedRequestIdRef.current = null;
-  }, []);
-
-  const handleLoadEnd = injectExtractor;
-
-  const handleNavigationStateChange = useCallback(
-    (nav: WebViewNavigation) => {
-      if (!activeRequest) {
-        return;
-      }
-      if (nav.url) {
-        topFrameUrlRef.current = nav.url;
-      }
-      if (nav.loading) {
-        injectedRequestIdRef.current = null;
-        return;
-      }
-      injectExtractor();
-    },
-    [activeRequest, injectExtractor],
-  );
-
-  const handleMessage = useCallback(
-    (event: WebViewMessageEvent) => {
-      if (!activeRequest) {
-        return;
-      }
-      try {
-        const payload = JSON.parse(event.nativeEvent.data);
-        if (payload?.id !== activeRequest.id) {
-          return;
-        }
-        if (payload.type === 'result') {
-          const finalUrl = validateSameOriginUrl(
-            String(payload.url || activeRequest.url),
-            activeRequest.allowedOrigin,
-          );
-          const res = {
-            ok: Boolean(payload.ok),
-            url: finalUrl,
-            html: String(payload.html || ''),
-            title: String(payload.title || ''),
-          };
-          const held = heldHttpErrorRef.current;
-          heldHttpErrorRef.current = null;
-          const outcome =
-            held?.id === activeRequest.id
-              ? resultAfterHttpError(res, held.error)
-              : res;
-          if (outcome instanceof Error) {
-            failHiddenWebviewRequest(activeRequest.id, outcome);
-          } else {
-            completeHiddenWebviewRequest(activeRequest.id, outcome);
-          }
-        } else if (payload.type === 'error') {
-          failHiddenWebviewRequest(
-            activeRequest.id,
-            new Error(payload.message || 'fetchViaWebview: extraction failed'),
-          );
-        }
-      } catch (err) {
-        failHiddenWebviewRequest(
-          activeRequest.id,
-          err instanceof Error ? err : new Error(String(err)),
-        );
-      }
-    },
-    [activeRequest],
-  );
-
-  const handleError = useCallback(
-    (event: WebViewErrorEvent) => {
-      if (!activeRequest) {
-        return;
-      }
+    const req = activeRequest;
+    const nativeHiddenWebView = NativeHiddenWebView;
+    if (!nativeHiddenWebView) {
       failHiddenWebviewRequest(
-        activeRequest.id,
-        new Error(
-          event.nativeEvent.description || 'fetchViaWebview: WebView error',
-        ),
+        req.id,
+        new Error('fetchViaWebview: NativeHiddenWebView module is unavailable'),
       );
-    },
-    [activeRequest],
-  );
+      return;
+    }
 
-  const handleHttpError = useCallback(
-    (event: WebViewHttpErrorEvent) => {
-      if (!activeRequest || activeRequest.waitForSelector) {
-        return;
-      }
-      const { statusCode, url, description } = event.nativeEvent;
-      if (statusCode < 400) {
-        return;
-      }
-      const currentTopUrl = topFrameUrlRef.current;
-      if (
-        currentTopUrl &&
-        url &&
-        url !== currentTopUrl &&
-        url !== activeRequest.url
-      ) {
-        return;
-      }
-      const error = new Error(
-        description
-          ? `fetchViaWebview: HTTP ${statusCode} (${description})`
-          : `fetchViaWebview: HTTP ${statusCode}`,
-      );
-      if (isPossibleSiteCheckStatus(statusCode)) {
-        heldHttpErrorRef.current = { id: activeRequest.id, error };
-        return;
-      }
-      failHiddenWebviewRequest(activeRequest.id, error);
-    },
-    [activeRequest],
-  );
-
-  const handleShouldStartLoadWithRequest = useCallback(
-    (request: ShouldStartLoadRequest) => {
-      if (!activeRequest) {
-        return false;
-      }
-      if (request.url === 'about:blank') {
-        return true;
-      }
-      try {
-        validateSameOriginUrl(request.url, activeRequest.allowedOrigin);
-        if (request.isTopFrame !== false) {
-          topFrameUrlRef.current = request.url;
-        }
-        return true;
-      } catch (err) {
-        // Android omits `isTopFrame` (`undefined`); only fail fast when explicitly top-frame
-        if (request.isTopFrame === true) {
+    let cancelled = false;
+    nativeHiddenWebView
+      .fetchPage(
+        req.id,
+        req.url,
+        req.allowedOrigin,
+        req.userAgent || defaultUserAgent,
+        req.waitForSelector ?? null,
+        req.timeoutMs,
+        Math.max(0, req.settleMs),
+      )
+      .then(
+        result => {
+          if (cancelled) {
+            return;
+          }
+          try {
+            const finalUrl = validateSameOriginUrl(
+              String(result.url || req.url),
+              req.allowedOrigin,
+            );
+            const res = {
+              ok: Boolean(result.ok),
+              url: finalUrl,
+              html: String(result.html || ''),
+              title: String(result.title || ''),
+              ...(result.challengeDetected ? { challengeDetected: true } : {}),
+            };
+            const outcome = result.heldHttpError
+              ? resultAfterHttpError(res, new Error(result.heldHttpError))
+              : res;
+            if (outcome instanceof Error) {
+              failHiddenWebviewRequest(req.id, outcome);
+            } else {
+              completeHiddenWebviewRequest(req.id, outcome);
+            }
+          } catch (err) {
+            failHiddenWebviewRequest(
+              req.id,
+              err instanceof Error ? err : new Error(String(err)),
+            );
+          }
+        },
+        err => {
+          if (cancelled) {
+            return;
+          }
           failHiddenWebviewRequest(
-            activeRequest.id,
+            req.id,
             err instanceof Error ? err : new Error(String(err)),
           );
-        }
-        return false;
-      }
-    },
-    [activeRequest],
-  );
+        },
+      );
 
-  const source = useMemo(
-    () => (activeRequest ? { uri: activeRequest.url } : undefined),
-    [activeRequest],
-  );
+    return () => {
+      cancelled = true;
+      nativeHiddenWebView.cancelRequest(req.id);
+    };
+  }, [activeRequest, defaultUserAgent]);
 
-  if (!activeRequest || !source) {
-    return null;
-  }
-
-  return (
-    <View
-      style={styles.hiddenContainer}
-      pointerEvents="none"
-      importantForAccessibility="no-hide-descendants"
-      accessibilityElementsHidden={true}
-    >
-      <WebView<object>
-        key={activeRequest.id}
-        ref={webViewRef}
-        source={source}
-        originWhitelist={['*']}
-        userAgent={activeRequest.userAgent || defaultUserAgent}
-        javaScriptEnabled={true}
-        domStorageEnabled={true}
-        thirdPartyCookiesEnabled={true}
-        setSupportMultipleWindows={false}
-        onLoadStart={handleLoadStart}
-        onLoadEnd={handleLoadEnd}
-        onNavigationStateChange={handleNavigationStateChange}
-        onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
-        onMessage={handleMessage}
-        onError={handleError}
-        onHttpError={handleHttpError}
-      />
-    </View>
-  );
+  return null;
 };
 
 export default HiddenWebViewHost;
-
-const styles = StyleSheet.create({
-  hiddenContainer: {
-    height: HIDDEN_VIEWPORT_HEIGHT,
-    left: -HIDDEN_OFFSCREEN_OFFSET,
-    opacity: 0,
-    overflow: 'hidden',
-    position: 'absolute',
-    top: 0,
-    width: HIDDEN_VIEWPORT_WIDTH,
-  },
-});

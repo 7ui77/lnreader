@@ -14,6 +14,11 @@ export interface ChallengeVerificationRequest {
   url: string;
   origin: string;
   userAgent?: string;
+  waitForSelector?: string;
+}
+
+export interface ChallengeVerificationOptions {
+  waitForSelector?: string;
 }
 
 type Entry = ChallengeVerificationRequest & {
@@ -44,6 +49,9 @@ const toPublic = (entry: Entry | null): ChallengeVerificationRequest | null =>
         url: entry.url,
         origin: entry.origin,
         userAgent: entry.userAgent,
+        ...(entry.waitForSelector
+          ? { waitForSelector: entry.waitForSelector }
+          : {}),
       }
     : null;
 
@@ -142,6 +150,7 @@ const originOf = (url: string): string | undefined => {
 export const requestChallengeVerification = (
   url: string,
   userAgent?: string,
+  options?: ChallengeVerificationOptions,
 ): Promise<boolean> => {
   const origin = originOf(url);
   if (
@@ -165,6 +174,9 @@ export const requestChallengeVerification = (
       url,
       origin,
       userAgent,
+      ...(options?.waitForSelector
+        ? { waitForSelector: options.waitForSelector }
+        : {}),
       settle: passed => {
         pendingByOrigin.delete(origin);
         resolve(passed);
